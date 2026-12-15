@@ -1,0 +1,73 @@
+name: set-resolution
+
+on:
+  workflow_dispatch:
+    inputs:
+      width:
+        description: Screen width
+        default: "1920"
+      height:
+        description: Screen height
+        default: "1080"
+      runner:
+        description: Runner image
+        type: choice
+        default: windows-latest
+        options:
+          - windows-latest
+          - windows-2025
+          - windows-2022
+
+jobs:
+  resolution:
+    runs-on: ${{ inputs.runner }}
+    env:
+      TARGET_W: ${{ inputs.width }}
+      TARGET_H: ${{ inputs.height }}
+    steps:
+      - name: Session info
+        shell: pwsh
+        run: |
+          "Session ID : $((Get-Process -Id $PID).SessionId)   (0 = no desktop, 1+ = interactive)"
+          "User       : $env:USERNAME"
+          Get-CimInstance Win32_VideoController | Format-Table Name, CurrentHorizontalResolution, CurrentVerticalResolution
+
+      # Set-DisplayResolution is a function from the 'ServerCore' module (wraps setres.exe).
+      # It lives in Windows PowerShell 5.1, so this step uses `shell: powershell`, not pwsh.
+      - name: Set resolution
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $w = [int]$env:TARGET_W
+          $h = [int]$env:TARGET_H
+
+          Set-DisplayResolution -Width $w -Height $h -Force
+          Start-Sleep -Seconds 3
+
+          Add-Type -AssemblyName System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          "Screen is now $($b.Width)x$($b.Height)"
+          if ($b.Width -ne $w -or $b.Height -ne $h) {
+            throw "Expected ${w}x${h} but the screen is $($b.Width)x$($b.Height)."
+          }
+
+      - name: Screenshot
+        if: always()
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          "Screen bounds seen by .NET: $($b.Width)x$($b.Height)"
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $g.Dispose()
+          $bmp.Save("$PWD\screen.png")
+          $bmp.Dispose()
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen
+          path: screen.png
