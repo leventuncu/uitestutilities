@@ -32,6 +32,61 @@ jobs:
           "User       : $env:USERNAME"
           Get-CimInstance Win32_VideoController | Format-Table Name, CurrentHorizontalResolution, CurrentVerticalResolution
 
+      - name: Diagnose display
+        if: always()
+        shell: pwsh
+        run: |
+          "SessionId        : $((Get-Process -Id $PID).SessionId)"
+          "UserInteractive  : $([Environment]::UserInteractive)   (False = service window station, no desktop)"
+          "whoami           : $(whoami)"
+          "--- quser ---"
+          quser 2>&1
+          "--- Win32_VideoController ---"
+          Get-CimInstance Win32_VideoController | Format-List Name, Status, AdapterCompatibility, VideoModeDescription, CurrentHorizontalResolution, CurrentVerticalResolution
+          "--- PnP display devices ---"
+          Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Format-Table Status, FriendlyName, InstanceId -AutoSize
+
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class Dev {
+            [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
+            public struct DISPLAY_DEVICE {
+              public int cb;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)]  public string DeviceName;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceString;
+              public int StateFlags;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceID;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceKey;
+            }
+            [DllImport("user32.dll")] public static extern bool EnumDisplayDevices(string dev, uint n, ref DISPLAY_DEVICE dd, uint flags);
+          }
+          "@
+          "--- EnumDisplayDevices (StateFlags: 1=attached, 4=primary) ---"
+          $dd = New-Object Dev+DISPLAY_DEVICE
+          $dd.cb = [Runtime.InteropServices.Marshal]::SizeOf($dd)
+          $n = 0
+          while ([Dev]::EnumDisplayDevices($null, $n, [ref]$dd, 0)) {
+            "[$n] $($dd.DeviceName) | $($dd.DeviceString) | flags=$($dd.StateFlags)"
+            $n++
+          }
+          if ($n -eq 0) { "No display devices visible to this process." }
+
+      - name: Try Set-DisplayResolution cmdlet
+        if: always()
+        continue-on-error: true
+        shell: powershell   # Windows PowerShell 5.1 (the cmdlet, if present, is not in pwsh 7)
+        run: |
+          $cmds = Get-Command Set-DisplayResolution, Get-DisplayResolution -ErrorAction SilentlyContinue
+          if (-not $cmds) { "Set-DisplayResolution is NOT available on this image."; exit 1 }
+          $cmds | Format-Table Name, CommandType, Source -AutoSize
+          "--- before ---"
+          Get-DisplayResolution
+          Set-DisplayResolution -Width ([int]$env:TARGET_W) -Height ([int]$env:TARGET_H) -Force
+          Start-Sleep -Seconds 3
+          "--- after ---"
+          Get-DisplayResolution
+
       - name: Set resolution
         shell: pwsh
         run: |
@@ -70,6 +125,11 @@ jobs:
           $modes = while ([Disp]::EnumDisplaySettings($null, $i++, [ref]$dm)) { "$($dm.dmPelsWidth)x$($dm.dmPelsHeight)" }
           $modes = $modes | Sort-Object -Unique
           "Supported modes: $($modes -join ', ')"
+
+          if (-not $modes) {
+            Write-Error "EnumDisplaySettings returned NO modes at all. This is a session/desktop or API problem, not a missing resolution. See the 'Diagnose display' step."
+            exit 1
+          }
 
           if ($modes -notcontains "${w}x${h}") {
             Write-Error "${w}x${h} is not offered by the display adapter. Pick one of the supported modes above."
